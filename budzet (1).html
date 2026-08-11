@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<title>Budżet · Francja ⇄ Polska</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: #0F1B2D; color: #EDEFF2; font-family: 'Inter', -apple-system, sans-serif; }
+  input, select, button { font-family: inherit; }
+  input[type=date]::-webkit-calendar-picker-indicator { filter: invert(0.7); }
+  input[type=color] { -webkit-appearance: none; appearance: none; border: none; background: none; width: 32px; height: 32px; padding: 0; border-radius: 8px; overflow: hidden; cursor: pointer; }
+  input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+  input[type=color]::-webkit-color-swatch { border: 1px solid #2A3F5F; border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.6/babel.min.js"></script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useCallback, useRef } = React;
+
+const STORAGE_KEY = "budget-app-data-v1";
+
+const DEFAULT_CATEGORIES = [
+  { id: "jedzenie", label: "Jedzenie", color: "#C9A227" },
+  { id: "mieszkanie", label: "Mieszkanie", color: "#7FA88F" },
+  { id: "transport", label: "Transport", color: "#7B92B2" },
+  { id: "rachunki", label: "Rachunki", color: "#C1594F" },
+  { id: "rozrywka", label: "Rozrywka", color: "#B48EAD" },
+  { id: "oszczednosci", label: "Oszczędności", color: "#5FA8D3" },
+  { id: "biznes", label: "Biznes", color: "#D8A657" },
+  { id: "inne", label: "Inne", color: "#8B97A8" },
+];
+
+const todayISO = () => new Date().toISOString().slice(0, 10);
+const uid = () => Math.random().toString(36).slice(2, 10);
+const fmt = (n, cur) => new Intl.NumberFormat("pl-PL", { style: "currency", currency: cur, maximumFractionDigits: 0 }).format(n || 0);
+
+const defaultData = { rate: 4.3, transactions: [], budgetPlan: {}, goals: [], categories: DEFAULT_CATEGORIES };
+
+function monthKey(d = new Date()) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; }
+function monthLabel(key) { const [y, m] = key.split("-").map(Number); return new Date(y, m - 1, 1).toLocaleDateString("pl-PL", { month: "long", year: "numeric" }); }
+function monthLabelShort(key) { const [y, m] = key.split("-").map(Number); return new Date(y, m - 1, 1).toLocaleDateString("pl-PL", { month: "short" }); }
+function shiftMonth(key, delta) { const [y, m] = key.split("-").map(Number); return monthKey(new Date(y, m - 1 + delta, 1)); }
+function lastNMonths(n) { const out = []; let k = monthKey(); for (let i = n - 1; i >= 0; i--) out.push(shiftMonth(k, -i)); return out; }
+
+function loadData() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (!parsed.categories) parsed.categories = DEFAULT_CATEGORIES;
+      return { ...defaultData, ...parsed };
+    }
+  } catch (e) {}
+  return defaultData;
+}
+function saveData(d) {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(d)); return true; } catch (e) { return false; }
+}
+
+// ---------- CSV helpers ----------
+function detectDelimiter(text) {
+  const firstLine = text.split(/\r?\n/)[0] || "";
+  const counts = { ",": (firstLine.match(/,/g) || []).length, ";": (firstLine.match(/;/g) || []).length, "\t": (firstLine.match(/\t/g) || []).length };
+  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
+}
+function parseCSV(text, delimiter) {
+  const rows = [];
+  let row = [], field = "", inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], next = text[i + 1];
+    if (inQuotes) {
+      if (c === '"' && next === '"') { field += '"'; i++; }
+      else if (c === '"') { inQuotes = false; }
+      else field += c;
+    } else {
+      if (c === '"') inQuotes = true;
+      else if (c === delimiter) { row.push(field); field = ""; }
+      else if (c === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+      else if (c === "\r") { /* skip */ }
+      else field += c;
+    }
+  }
+  if (field.length || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((c) => c.trim() !== ""));
+}
+function parseAmount(str) {
+  if (typeof str !== "string") return NaN;
+  let s = str.trim().replace(/[^\d,.\-]/g, "");
+  if (s.includes(",") && s.includes(".")) {
+    if (s.lastIndexOf(",") > s.lastIndexOf(".")) s = s.replace(/\./g, "").replace(",", ".");
+    else s = s.replace(/,/g, "");
+  } else if (s.includes(",")) {
+    s = s.replace(",", ".");
+  }
+  return parseFloat(s);
+}
+function parseDateFlexible(str) {
+  if (!str) return null;
+  const s = str.trim();
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^(\d{1,2})[.\/](\d{1,2})[.\/](\d{4})/);
+  if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  m = s.match(/^(\d{1,2})[.\/](\d{1,2})[.\/](\d{2})$/);
+  if (m) return `20${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  return null;
+}
+
+const Icon = ({ path, size = 16, color = "currentColor" }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d={path} />
+  </svg>
+);
+const paths = {
+  plus: "M12 5v14M5 12h14",
+  trash: "M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6h14z",
+  swap: "M7 3l4 4-4 4M17 21l-4-4 4-4M3 7h13M21 17H8",
+  home: "M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2V9zM9 22V12h6v10",
+  receipt: "M4 2h16v20l-3-2-2 2-2-2-2 2-2-2-2 2-3-2V2z",
+  calendar: "M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2z",
+  target: "M12 22a10 10 0 100-20 10 10 0 000 20zM12 16a4 4 0 100-8 4 4 0 000 8zM12 12h.01",
+  check: "M20 6L9 17l-5-5",
+  settings: "M12 15a3 3 0 100-6 3 3 0 000 6z M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z",
+  chart: "M3 3v18h18M7 16l4-6 4 3 5-8",
+  download: "M12 3v12m0 0l-4-4m4 4l4-4M4 21h16",
+  upload: "M12 21V9m0 0l-4 4m4-4l4 4M4 3h16",
+  edit: "M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7M18.5 2.5a2.12 2.12 0 013 3L12 15l-4 1 1-4 9.5-9.5z",
+  bank: "M3 21h18M3 10h18M5 6l7-4 7 4M4 10v11M20 10v11M8 14v3M12 14v3M16 14v3",
+};
+
+function App() {
+  const [data, setData] = useState(loadData);
+  const [tab, setTab] = useState("pulpit");
+  const [saveState, setSaveState] = useState("idle");
+  const [selectedMonth, setSelectedMonth] = useState(monthKey());
+  const fileInputRef = useRef(null);
+  const [importMsg, setImportMsg] = useState(null);
+
+  const update = useCallback((updater) => {
+    setData((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      setSaveState("saving");
+      const ok = saveData(next);
+      setSaveState(ok ? "saved" : "error");
+      setTimeout(() => setSaveState("idle"), 1200);
+      return next;
+    });
+  }, []);
+
+  const toPLN = useCallback((amount, currency) => currency === "EUR" ? amount * data.rate : amount, [data.rate]);
+
+  const balances = useMemo(() => {
+    let eur = 0, pln = 0;
+    for (const t of data.transactions) {
+      const sign = t.type === "income" ? 1 : -1;
+      if (t.currency === "EUR") eur += sign * t.amount; else pln += sign * t.amount;
+    }
+    return { eur, pln, totalPLN: eur * data.rate + pln };
+  }, [data.transactions, data.rate]);
+
+  const exportData = () => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `budzet-kopia-${todayISO()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const importData = (file) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const parsed = JSON.parse(e.target.result);
+        if (!parsed.categories) parsed.categories = DEFAULT_CATEGORIES;
+        update(() => ({ ...defaultData, ...parsed }));
+        setImportMsg({ ok: true, text: "Dane wczytane pomyślnie." });
+      } catch (err) {
+        setImportMsg({ ok: false, text: "Nie udało się odczytać pliku — sprawdź, czy to poprawna kopia zapasowa." });
+      }
+      setTimeout(() => setImportMsg(null), 4000);
+    };
+    reader.readAsText(file);
+  };
+
+  return (
+    <div style={{ minHeight: "100vh" }}>
+      <Header saveState={saveState} balances={balances} rate={data.rate} onRateChange={(r) => update((d) => ({ ...d, rate: r }))} />
+      <Nav tab={tab} setTab={setTab} />
+      <main style={{ maxWidth: 1000, margin: "0 auto", padding: "0 16px 60px" }}>
+        {tab === "pulpit" && <Pulpit data={data} balances={balances} toPLN={toPLN} />}
+        {tab === "wydatki" && <Wydatki data={data} update={update} />}
+        {tab === "budzet" && <BudzetMiesieczny data={data} update={update} selectedMonth={selectedMonth} setSelectedMonth={setSelectedMonth} toPLN={toPLN} />}
+        {tab === "cele" && <Cele data={data} update={update} toPLN={toPLN} />}
+        {tab === "raporty" && <Raporty data={data} toPLN={toPLN} />}
+        {tab === "ustawienia" && (
+          <Ustawienia data={data} update={update} onExport={exportData} onImportClick={() => fileInputRef.current?.click()} importMsg={importMsg} />
+        )}
+      </main>
+      <input ref={fileInputRef} type="file" accept="application/json" style={{ display: "none" }}
+        onChange={(e) => { if (e.target.files[0]) importData(e.target.files[0]); e.target.value = ""; }} />
+      <footer style={{ textAlign: "center", padding: "20px 16px 40px", fontSize: 11, color: "#3E4E68" }}>
+        Dane zapisywane lokalnie w tej przeglądarce, na tym urządzeniu. Rób kopie zapasowe w Ustawieniach.
+      </footer>
+    </div>
+  );
+}
+
+function Header({ saveState, balances, rate, onRateChange }) {
+  const [editingRate, setEditingRate] = useState(false);
+  const [rateInput, setRateInput] = useState(String(rate));
+  return (
+    <header style={{ borderBottom: "1px solid #1F3350" }}>
+      <div style={{ maxWidth: 1000, margin: "0 auto", padding: "24px 16px 20px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 16 }}>
+          <div>
+            <div style={{ fontSize: 12, color: "#8B97A8", letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: 6 }}>
+              Twój budżet · Francja ⇄ Polska
+            </div>
+            <h1 style={{ fontFamily: "'Fraunces', serif", fontWeight: 600, fontSize: 34, margin: 0, lineHeight: 1.1 }}>
+              {fmt(balances.totalPLN, "PLN")}
+            </h1>
+            <div style={{ fontSize: 12, color: "#5A6B84", marginTop: 6, fontFamily: "'IBM Plex Mono', monospace" }}>
+              łączne saldo, przeliczone na PLN
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 20 }}>
+            <BalancePill label="EUR" value={fmt(balances.eur, "EUR")} color="#C9A227" />
+            <BalancePill label="PLN" value={fmt(balances.pln, "PLN")} color="#7FA88F" />
+          </div>
+        </div>
+        <div style={{ marginTop: 18, display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", background: "#16263D", borderRadius: 10, width: "fit-content", border: "1px solid #1F3350", flexWrap: "wrap" }}>
+          <Icon path={paths.swap} size={15} color="#8B97A8" />
+          <span style={{ fontSize: 13, color: "#8B97A8" }}>1 EUR =</span>
+          {editingRate ? (
+            <input autoFocus value={rateInput} onChange={(e) => setRateInput(e.target.value)}
+              onBlur={() => { onRateChange(parseFloat(rateInput) || rate); setEditingRate(false); }}
+              onKeyDown={(e) => { if (e.key === "Enter") { onRateChange(parseFloat(rateInput) || rate); setEditingRate(false); } }}
+              style={{ width: 60, background: "#0F1B2D", border: "1px solid #2A3F5F", borderRadius: 6, color: "#EDEFF2", fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, padding: "2px 6px" }} />
+          ) : (
+            <button onClick={() => { setRateInput(String(rate)); setEditingRate(true); }}
+              style={{ background: "none", border: "none", color: "#EDEFF2", fontFamily: "'IBM Plex Mono', monospace", fontSize: 13, cursor: "pointer", textDecoration: "underline dotted", padding: 0 }}>
+              {rate} PLN
+            </button>
+          )}
+          <span style={{ fontSize: 11, color: "#5A6B84" }}>(dotknij, by zmienić)</span>
+          {saveState !== "idle" && (
+            <span style={{ fontSize: 11, color: saveState === "saved" ? "#7FA88F" : saveState === "error" ? "#C1594F" : "#8B97A8" }}>
+              {saveState === "saving" ? "zapisywanie…" : saveState === "saved" ? "✓ zapisano" : "błąd zapisu"}
+            </span>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}
+
+function BalancePill({ label, value, color }) {
+  return (
+    <div style={{ textAlign: "right" }}>
+      <div style={{ fontSize: 11, color, letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 2 }}>{label}</div>
+      <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 17, fontWeight: 600 }}>{value}</div>
+    </div>
+  );
+}
+
+function Nav({ tab, setTab }) {
+  const items = [
+    { id: "pulpit", label: "Pulpit", icon: paths.home },
+    { id: "wydatki", label: "Wydatki", icon: paths.receipt },
+    { id: "budzet", label: "Budżet", icon: paths.calendar },
+    { id: "cele", label: "Cele", icon: paths.target },
+    { id: "raporty", label: "Raporty", icon: paths.chart },
+    { id: "ustawienia", label: "Ustawienia", icon: paths.settings },
+  ];
+  return (
+    <nav style={{ maxWidth: 1000, margin: "0 auto", padding: "16px 16px 0", display: "flex", gap: 4, overflowX: "auto" }}>
+      {items.map((it) => {
+        const active = tab === it.id;
+        return (
+          <button key={it.id} onClick={() => setTab(it.id)} style={{
+            display: "flex", alignItems: "center", gap: 6, whiteSpace: "nowrap", flexShrink: 0,
+            background: active ? "#16263D" : "transparent", color: active ? "#EDEFF2" : "#8B97A8",
+            border: "1px solid", borderColor: active ? "#2A3F5F" : "transparent",
+            borderRadius: "10px 10px 0 0", padding: "10px 14px", fontSize: 13, fontWeight: 500, cursor: "pointer",
+          }}>
+            <Icon path={it.icon} size={14} /> {it.label}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
+function Pulpit({ data, balances, toPLN }) {
+  const categories = data.categories;
+  const currentMonth = monthKey();
+  const monthTx = data.transactions.filter((t) => t.date.startsWith(currentMonth));
+  const spentByCategory = useMemo(() => {
+    const map = {};
+    for (const t of monthTx) { if (t.type !== "expense") continue; map[t.category] = (map[t.category] || 0) + toPLN(t.amount, t.currency); }
+    return categories.map((c) => ({ ...c, value: map[c.id] || 0 })).filter((c) => c.value > 0).sort((a, b) => b.value - a.value);
+  }, [monthTx, toPLN, categories]);
+  const income = monthTx.filter((t) => t.type === "income").reduce((s, t) => s + toPLN(t.amount, t.currency), 0);
+  const expense = monthTx.filter((t) => t.type === "expense").reduce((s, t) => s + toPLN(t.amount, t.currency), 0);
+  const recentTx = [...data.transactions].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 6);
+  const maxCat = Math.max(1, ...spentByCategory.map((c) => c.value));
+
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 18, marginTop: 22 }}>
+      <Card title="Ten miesiąc" icon={paths.calendar}>
+        <div style={{ display: "flex", gap: 24, marginBottom: 16 }}>
+          <div><div style={{ fontSize: 12, color: "#7FA88F" }}>Wpływy</div><div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 19 }}>{fmt(income, "PLN")}</div></div>
+          <div><div style={{ fontSize: 12, color: "#C1594F" }}>Wydatki</div><div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 19 }}>{fmt(expense, "PLN")}</div></div>
+        </div>
+        {spentByCategory.length > 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {spentByCategory.map((c) => (
+              <div key={c.id}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 3 }}>
+                  <span>{c.label}</span><span style={{ color: "#8B97A8", fontFamily: "'IBM Plex Mono', monospace" }}>{fmt(c.value, "PLN")}</span>
+                </div>
+                <div style={{ height: 6, background: "#1F3350", borderRadius: 3, overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: `${(c.value / maxCat) * 100}%`, background: c.color, borderRadius: 3 }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : <EmptyHint text="Brak wydatków w tym miesiącu jeszcze." />}
+      </Card>
+
+      <Card title="Ostatnie transakcje" icon={paths.receipt}>
+        {recentTx.length === 0 ? <EmptyHint text="Dodaj pierwszą transakcję w zakładce Wydatki." /> : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {recentTx.map((t) => (
+              <div key={t.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13 }}>
+                <div><div style={{ color: "#EDEFF2" }}>{t.note || categories.find((c) => c.id === t.category)?.label || "Bez kategorii"}</div><div style={{ color: "#5A6B84", fontSize: 11 }}>{t.date}</div></div>
+                <div style={{ fontFamily: "'IBM Plex Mono', monospace", color: t.type === "income" ? "#7FA88F" : "#EDEFF2" }}>
+                  {t.type === "income" ? "+" : "−"}{fmt(t.amount, t.currency)}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      <div style={{ gridColumn: "1 / -1" }}>
+        <Card title="Cele oszczędnościowe" icon={paths.target}>
+          {data.goals.length === 0 ? <EmptyHint text="Nie masz jeszcze żadnych celów. Dodaj je w zakładce Cele." /> : (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 16 }}>
+              {data.goals.map((g) => {
+                const pct = Math.min(100, (toPLN(g.current, g.currency) / toPLN(g.target, g.currency)) * 100);
+                return (
+                  <div key={g.id}>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 6 }}><span>{g.name}</span><span style={{ color: "#8B97A8" }}>{Math.round(pct)}%</span></div>
+                    <div style={{ height: 8, background: "#1F3350", borderRadius: 4, overflow: "hidden" }}><div style={{ height: "100%", width: `${pct}%`, background: "#C9A227", borderRadius: 4 }} /></div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function EmptyHint({ text }) { return <div style={{ fontSize: 13, color: "#5A6B84", padding: "24px 0", textAlign: "center" }}>{text}</div>; }
+
+function Card({ title, icon, children, right }) {
+  return (
+    <div style={{ background: "#16263D", border: "1px solid #1F3350", borderRadius: 14, padding: 18 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {icon && <Icon path={icon} size={15} color="#C9A227" />}
+          <h3 style={{ fontFamily: "'Fraunces', serif", fontWeight: 600, fontSize: 16, margin: 0 }}>{title}</h3>
+        </div>
+        {right}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Wydatki({ data, update }) {
+  const categories = data.categories;
+  const [form, setForm] = useState({ date: todayISO(), amount: "", currency: "PLN", category: categories[0]?.id || "", type: "expense", note: "" });
+  const [filter, setFilter] = useState("all");
+
+  const addTx = () => {
+    const amount = parseFloat(form.amount);
+    if (!amount || amount <= 0) return;
+    const tx = { id: uid(), ...form, amount };
+    update((d) => ({ ...d, transactions: [tx, ...d.transactions] }));
+    setForm({ ...form, amount: "", note: "" });
+  };
+  const removeTx = (id) => update((d) => ({ ...d, transactions: d.transactions.filter((t) => t.id !== id) }));
+  const recategorize = (id, categoryId) => update((d) => ({ ...d, transactions: d.transactions.map((t) => t.id === id ? { ...t, category: categoryId } : t) }));
+  const filtered = useMemo(() => {
+    let list = [...data.transactions].sort((a, b) => b.date.localeCompare(a.date));
+    if (filter !== "all") list = list.filter((t) => t.category === filter);
+    return list;
+  }, [data.transactions, filter]);
+
+  return (
+    <div style={{ marginTop: 22 }}>
+      <Card title="Dodaj transakcję" icon={paths.plus}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end" }}>
+          <Field label="Data"><input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} style={inputStyle} /></Field>
+          <Field label="Kwota"><input type="number" placeholder="0" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} style={{ ...inputStyle, width: 90, fontFamily: "'IBM Plex Mono', monospace" }} /></Field>
+          <Field label="Waluta"><select value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })} style={inputStyle}><option value="PLN">PLN</option><option value="EUR">EUR</option></select></Field>
+          <Field label="Typ"><select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })} style={inputStyle}><option value="expense">Wydatek</option><option value="income">Wpływ</option></select></Field>
+          <Field label="Kategoria"><select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} style={inputStyle}>{categories.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}</select></Field>
+          <Field label="Notatka"><input placeholder="opcjonalnie" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} style={{ ...inputStyle, width: 140 }} /></Field>
+          <button onClick={addTx} style={primaryBtn}><Icon path={paths.plus} size={14} color="#0F1B2D" /> Dodaj</button>
+        </div>
+      </Card>
+
+      <div style={{ marginTop: 18 }}>
+        <div style={{ display: "flex", gap: 6, marginBottom: 12, flexWrap: "wrap" }}>
+          <Chip active={filter === "all"} onClick={() => setFilter("all")} label="Wszystkie" />
+          {categories.map((c) => <Chip key={c.id} active={filter === c.id} onClick={() => setFilter(c.id)} label={c.label} color={c.color} />)}
+        </div>
+        <Card title={`Historia (${filtered.length})`} icon={paths.receipt}>
+          {filtered.length === 0 ? <EmptyHint text="Brak transakcji." /> : (
+            <div style={{ display: "flex", flexDirection: "column" }}>
+              {filtered.map((t) => {
+                const cat = categories.find((c) => c.id === t.category);
+                return (
+                  <div key={t.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 0", borderBottom: "1px solid #1F3350", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                      <span style={{ width: 8, height: 8, borderRadius: 4, background: cat?.color || "#5A6B84", display: "inline-block", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.note || cat?.label || "Bez kategorii"}</div>
+                        <div style={{ fontSize: 11, color: "#5A6B84" }}>{t.date}</div>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <select value={t.category} onChange={(e) => recategorize(t.id, e.target.value)}
+                        style={{ ...inputStyle, padding: "4px 6px", fontSize: 11 }}>
+                        {categories.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+                      </select>
+                      <span style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 14, color: t.type === "income" ? "#7FA88F" : "#EDEFF2" }}>{t.type === "income" ? "+" : "−"}{fmt(t.amount, t.currency)}</span>
+                      <button onClick={() => removeTx(t.id)} style={iconBtn}><Icon path={paths.trash} size={14} /></button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, children }) { return <div><div style={{ fontSize: 11, color: "#8B97A8", marginBottom: 4 }}>{label}</div>{children}</div>; }
+function Chip({ active, onClick, label, color }) {
+  return (
+    <button onClick={onClick} style={{ padding: "6px 12px", borderRadius: 20, fontSize: 12, cursor: "pointer", background: active ? (color || "#2A3F5F") : "transparent", color: active ? "#0F1B2D" : "#8B97A8", border: `1px solid ${active ? (color || "#2A3F5F") : "#1F3350"}`, fontWeight: active ? 600 : 400 }}>{label}</button>
+  );
+}
+
+const inputStyle = { background: "#0F1B2D", border: "1px solid #2A3F5F", borderRadius: 8, color: "#EDEFF2", fontSize: 13, padding: "8px 10px" };
+const primaryBtn = { display: "flex", alignItems: "center", gap: 6, background: "#C9A227", color: "#0F1B2D", border: "none", borderRadius: 8, padding: "9px 16px", fontSize: 13, fontWeight: 600, cursor: "pointer" };
+const secondaryBtn = { display: "flex", alignItems: "center", gap: 6, background: "#1F3350", color: "#EDEFF2", border: "1px solid #2A3F5F", borderRadius: 8, padding: "9px 16px", fontSize: 13, fontWeight: 600, cursor: "pointer" };
+const iconBtn = { background: "none", border: "none", color: "#5A6B84", cursor: "pointer", padding: 4, display: "flex" };
+const navMonthBtn = { background: "#16263D", border: "1px solid #1F3350", color: "#EDEFF2", borderRadius: 8, width: 32, height: 32, cursor: "pointer", fontSize: 16 };
+
+function BudzetMiesieczny({ data, update, selectedMonth, setSelectedMonth, toPLN }) {
+  const categories = data.categories;
+  const plan = data.budgetPlan[selectedMonth] || {};
+  const setPlanned = (catId, amount, currency) => {
+    update((d) => ({ ...d, budgetPlan: { ...d.budgetPlan, [selectedMonth]: { ...(d.budgetPlan[selectedMonth] || {}), [catId]: { amount: parseFloat(amount) || 0, currency } } } }));
+  };
+  const spentByCat = useMemo(() => {
+    const map = {};
+    for (const t of data.transactions) { if (t.type !== "expense" || !t.date.startsWith(selectedMonth)) continue; map[t.category] = (map[t.category] || 0) + toPLN(t.amount, t.currency); }
+    return map;
+  }, [data.transactions, selectedMonth, toPLN]);
+  const totalPlanned = categories.reduce((s, c) => s + toPLN(plan[c.id]?.amount || 0, plan[c.id]?.currency || "PLN"), 0);
+  const totalSpent = Object.values(spentByCat).reduce((a, b) => a + b, 0);
+
+  return (
+    <div style={{ marginTop: 22 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
+        <button onClick={() => setSelectedMonth(shiftMonth(selectedMonth, -1))} style={navMonthBtn}>‹</button>
+        <div style={{ fontFamily: "'Fraunces', serif", fontSize: 17, textTransform: "capitalize", minWidth: 150, textAlign: "center" }}>{monthLabel(selectedMonth)}</div>
+        <button onClick={() => setSelectedMonth(shiftMonth(selectedMonth, 1))} style={navMonthBtn}>›</button>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 18, marginBottom: 18 }}>
+        <Card title="Zaplanowano"><div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 22 }}>{fmt(totalPlanned, "PLN")}</div></Card>
+        <Card title="Wydano dotychczas"><div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 22, color: totalSpent > totalPlanned && totalPlanned > 0 ? "#C1594F" : "#EDEFF2" }}>{fmt(totalSpent, "PLN")}</div></Card>
+      </div>
+      <Card title="Plan wg kategorii" icon={paths.calendar}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {categories.map((c) => {
+            const planned = plan[c.id]?.amount || 0;
+            const cur = plan[c.id]?.currency || "PLN";
+            const spent = spentByCat[c.id] || 0;
+            const plannedPLN = toPLN(planned, cur);
+            const pct = plannedPLN > 0 ? Math.min(100, (spent / plannedPLN) * 100) : 0;
+            const over = plannedPLN > 0 && spent > plannedPLN;
+            return (
+              <div key={c.id}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}><span style={{ width: 8, height: 8, borderRadius: 4, background: c.color, display: "inline-block" }} /><span style={{ fontSize: 13 }}>{c.label}</span></div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <input type="number" placeholder="0" defaultValue={planned || ""} onBlur={(e) => setPlanned(c.id, e.target.value, cur)} style={{ ...inputStyle, width: 75, padding: "5px 8px", fontFamily: "'IBM Plex Mono', monospace" }} />
+                    <select value={cur} onChange={(e) => setPlanned(c.id, planned, e.target.value)} style={{ ...inputStyle, padding: "5px 6px" }}><option value="PLN">PLN</option><option value="EUR">EUR</option></select>
+                  </div>
+                </div>
+                <div style={{ height: 6, background: "#1F3350", borderRadius: 3, overflow: "hidden" }}><div style={{ height: "100%", width: `${pct}%`, background: over ? "#C1594F" : c.color, borderRadius: 3 }} /></div>
+                <div style={{ fontSize: 11, color: "#5A6B84", marginTop: 3 }}>{fmt(spent, "PLN")} z {fmt(plannedPLN, "PLN")}{over && <span style={{ color: "#C1594F" }}> · przekroczono</span>}</div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function Cele({ data, update, toPLN }) {
+  const [form, setForm] = useState({ name: "", target: "", currency: "PLN", deadline: "" });
+  const addGoal = () => {
+    if (!form.name || !form.target) return;
+    const goal = { id: uid(), name: form.name, target: parseFloat(form.target), currency: form.currency, deadline: form.deadline, current: 0 };
+    update((d) => ({ ...d, goals: [...d.goals, goal] }));
+    setForm({ name: "", target: "", currency: "PLN", deadline: "" });
+  };
+  const removeGoal = (id) => update((d) => ({ ...d, goals: d.goals.filter((g) => g.id !== id) }));
+  const addToGoal = (id, amount) => update((d) => ({ ...d, goals: d.goals.map((g) => g.id === id ? { ...g, current: Math.max(0, g.current + amount) } : g) }));
+
+  return (
+    <div style={{ marginTop: 22 }}>
+      <Card title="Nowy cel" icon={paths.plus}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end" }}>
+          <Field label="Nazwa"><input placeholder="np. Fundusz na przeprowadzkę" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} style={{ ...inputStyle, width: 200 }} /></Field>
+          <Field label="Kwota docelowa"><input type="number" placeholder="0" value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })} style={{ ...inputStyle, width: 100, fontFamily: "'IBM Plex Mono', monospace" }} /></Field>
+          <Field label="Waluta"><select value={form.currency} onChange={(e) => setForm({ ...form, currency: e.target.value })} style={inputStyle}><option value="PLN">PLN</option><option value="EUR">EUR</option></select></Field>
+          <Field label="Termin"><input type="date" value={form.deadline} onChange={(e) => setForm({ ...form, deadline: e.target.value })} style={inputStyle} /></Field>
+          <button onClick={addGoal} style={primaryBtn}><Icon path={paths.plus} size={14} color="#0F1B2D" /> Dodaj cel</button>
+        </div>
+      </Card>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 16, marginTop: 18 }}>
+        {data.goals.length === 0 && <EmptyHint text="Dodaj swój pierwszy cel oszczędnościowy powyżej." />}
+        {data.goals.map((g) => {
+          const pct = Math.min(100, (toPLN(g.current, g.currency) / toPLN(g.target, g.currency)) * 100);
+          const daysLeft = g.deadline ? Math.ceil((new Date(g.deadline) - new Date()) / 86400000) : null;
+          return (
+            <div key={g.id} style={{ background: "#16263D", border: "1px solid #1F3350", borderRadius: 14, padding: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                <div>
+                  <div style={{ fontFamily: "'Fraunces', serif", fontSize: 16, marginBottom: 2 }}>{g.name}</div>
+                  {g.deadline && <div style={{ fontSize: 11, color: daysLeft < 0 ? "#C1594F" : "#5A6B84" }}>{daysLeft >= 0 ? `${daysLeft} dni do terminu` : "termin minął"}</div>}
+                </div>
+                <button onClick={() => removeGoal(g.id)} style={iconBtn}><Icon path={paths.trash} size={14} /></button>
+              </div>
+              <div style={{ margin: "14px 0 6px", height: 8, background: "#1F3350", borderRadius: 4, overflow: "hidden" }}><div style={{ height: "100%", width: `${pct}%`, background: "#C9A227", borderRadius: 4 }} /></div>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#8B97A8", marginBottom: 12 }}>
+                <span style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{fmt(g.current, g.currency)} / {fmt(g.target, g.currency)}</span><span>{Math.round(pct)}%</span>
+              </div>
+              <QuickAdd onAdd={(amt) => addToGoal(g.id, amt)} currency={g.currency} />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function QuickAdd({ onAdd, currency }) {
+  const [val, setVal] = useState("");
+  return (
+    <div style={{ display: "flex", gap: 8 }}>
+      <input type="number" placeholder={`dodaj (${currency})`} value={val} onChange={(e) => setVal(e.target.value)} style={{ ...inputStyle, flex: 1, fontFamily: "'IBM Plex Mono', monospace" }} />
+      <button onClick={() => { const n = parseFloat(val); if (n) { onAdd(n); setVal(""); } }} style={{ ...primaryBtn, padding: "8px 12px" }}><Icon path={paths.check} size={14} color="#0F1B2D" /></button>
+    </div>
+  );
+}
+
+function Raporty({ data, toPLN }) {
+  const months = lastNMonths(6);
+  const categories = data.categories;
+
+  const monthlyTotals = useMemo(() => months.map((mk) => {
+    const tx = data.transactions.filter((t) => t.date.startsWith(mk));
+    const income = tx.filter((t) => t.type === "income").reduce((s, t) => s + toPLN(t.amount, t.currency), 0);
+    const expense = tx.filter((t) => t.type === "expense").reduce((s, t) => s + toPLN(t.amount, t.currency), 0);
+    return { mk, income, expense };
+  }), [months, data.transactions, toPLN]);
+
+  const maxVal = Math.max(1, ...monthlyTotals.flatMap((m) => [m.income, m.expense]));
+
+  const catAvg = useMemo(() => {
+    const sums = {};
+    for (const mk of months) {
+      const tx = data.transactions.filter((t) => t.date.startsWith(mk) && t.type === "expense");
+      for (const t of tx) sums[t.category] = (sums[t.category] || 0) + toPLN(t.amount, t.currency);
+    }
+    return categories.map((c) => ({ ...c, avg: (sums[c.id] || 0) / months.length })).filter((c) => c.avg > 0).sort((a, b) => b.avg - a.avg);
+  }, [months, data.transactions, toPLN, categories]);
+
+  const avgSaving = monthlyTotals.reduce((s, m) => s + (m.income - m.expense), 0) / months.length;
+
+  return (
+    <div style={{ marginTop: 22, display: "flex", flexDirection: "column", gap: 18 }}>
+      <Card title="Wpływy i wydatki — ostatnie 6 miesięcy" icon={paths.chart}>
+        <div style={{ display: "flex", alignItems: "flex-end", gap: 14, height: 160, paddingTop: 10 }}>
+          {monthlyTotals.map((m) => (
+            <div key={m.mk} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "flex-end", gap: 3, height: 120 }}>
+                <div title={fmt(m.income, "PLN")} style={{ width: 12, height: `${(m.income / maxVal) * 100}%`, background: "#7FA88F", borderRadius: "3px 3px 0 0", minHeight: 2 }} />
+                <div title={fmt(m.expense, "PLN")} style={{ width: 12, height: `${(m.expense / maxVal) * 100}%`, background: "#C1594F", borderRadius: "3px 3px 0 0", minHeight: 2 }} />
+              </div>
+              <div style={{ fontSize: 11, color: "#8B97A8", textTransform: "capitalize" }}>{monthLabelShort(m.mk)}</div>
+            </div>
+          ))}
+        </div>
+        <div style={{ display: "flex", gap: 16, marginTop: 14, fontSize: 12, color: "#8B97A8" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 5 }}><span style={{ width: 8, height: 8, borderRadius: 2, background: "#7FA88F", display: "inline-block" }} /> Wpływy</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 5 }}><span style={{ width: 8, height: 8, borderRadius: 2, background: "#C1594F", display: "inline-block" }} /> Wydatki</div>
+        </div>
+      </Card>
+
+      <Card title="Średnio miesięcznie odkładasz">
+        <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 24, color: avgSaving >= 0 ? "#7FA88F" : "#C1594F" }}>
+          {avgSaving >= 0 ? "+" : ""}{fmt(avgSaving, "PLN")}
+        </div>
+        <div style={{ fontSize: 12, color: "#5A6B84", marginTop: 4 }}>średnia z ostatnich {months.length} miesięcy</div>
+      </Card>
+
+      <Card title="Średnie wydatki wg kategorii (6 mies.)" icon={paths.chart}>
+        {catAvg.length === 0 ? <EmptyHint text="Za mało danych, żeby pokazać trendy." /> : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {catAvg.map((c) => (
+              <div key={c.id}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 3 }}>
+                  <span>{c.label}</span><span style={{ color: "#8B97A8", fontFamily: "'IBM Plex Mono', monospace" }}>{fmt(c.avg, "PLN")}/mies.</span>
+                </div>
+                <div style={{ height: 6, background: "#1F3350", borderRadius: 3, overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: `${(c.avg / catAvg[0].avg) * 100}%`, background: c.color, borderRadius: 3 }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+// ---------- IMPORT Z BANKU (CSV) ----------
+function ImportBankowyCSV({ data, update }) {
+  const [step, setStep] = useState(1); // 1 upload, 2 mapping, 3 done
+  const [rows, setRows] = useState([]);
+  const [headers, setHeaders] = useState([]);
+  const [mapping, setMapping] = useState({ date: "", amount: "", desc: "" });
+  const [currency, setCurrency] = useState("PLN");
+  const [defaultCategory, setDefaultCategory] = useState(data.categories[0]?.id || "");
+  const [signMode, setSignMode] = useState("auto"); // auto = ujemne wydatek/dodatnie wpływ; all_expense; all_income
+  const [error, setError] = useState(null);
+  const [resultCount, setResultCount] = useState(0);
+  const fileRef = useRef(null);
+
+  const handleFile = (file) => {
+    setError(null);
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const text = e.target.result;
+        const delim = detectDelimiter(text);
+        const parsed = parseCSV(text, delim);
+        if (parsed.length < 2) { setError("Plik wygląda na pusty albo nieprawidłowy."); return; }
+        const hdrs = parsed[0];
+        const body = parsed.slice(1);
+        setHeaders(hdrs);
+        setRows(body);
+        // proste zgadywanie kolumn po nazwie
+        const guess = (keys) => hdrs.findIndex((h) => keys.some((k) => h.toLowerCase().includes(k)));
+        const dateIdx = guess(["data", "date"]);
+        const amountIdx = guess(["kwota", "amount", "wartość", "value", "montant"]);
+        const descIdx = guess(["opis", "tytuł", "description", "label", "libell", "kontrahent"]);
+        setMapping({
+          date: dateIdx >= 0 ? String(dateIdx) : "0",
+          amount: amountIdx >= 0 ? String(amountIdx) : "1",
+          desc: descIdx >= 0 ? String(descIdx) : (hdrs.length > 2 ? "2" : ""),
+        });
+        setStep(2);
+      } catch (err) {
+        setError("Nie udało się odczytać pliku CSV.");
+      }
+    };
+    reader.readAsText(file, "UTF-8");
+  };
+
+  const preview = useMemo(() => {
+    if (step !== 2 || mapping.date === "" || mapping.amount === "") return [];
+    return rows.slice(0, 5).map((r) => {
+      const rawAmount = r[parseInt(mapping.amount)];
+      const rawDate = r[parseInt(mapping.date)];
+      const amt = parseAmount(rawAmount);
+      const dt = parseDateFlexible(rawDate);
+      return {
+        date: dt || rawDate,
+        amount: amt,
+        desc: mapping.desc !== "" ? r[parseInt(mapping.desc)] : "",
+      };
+    });
+  }, [rows, mapping, step]);
+
+  const doImport = () => {
+    const newTx = [];
+    for (const r of rows) {
+      const rawAmount = r[parseInt(mapping.amount)];
+      const rawDate = r[parseInt(mapping.date)];
+      const amt = parseAmount(rawAmount);
+      const dt = parseDateFlexible(rawDate);
+      if (!dt || isNaN(amt) || amt === 0) continue;
+      let type;
+      if (signMode === "all_expense") type = "expense";
+      else if (signMode === "all_income") type = "income";
+      else type = amt < 0 ? "expense" : "income";
+      newTx.push({
+        id: uid(), date: dt, amount: Math.abs(amt), currency,
+        category: defaultCategory, type,
+        note: mapping.desc !== "" ? (r[parseInt(mapping.desc)] || "").trim() : "",
+      });
+    }
+    update((d) => ({ ...d, transactions: [...newTx, ...d.transactions] }));
+    setResultCount(newTx.length);
+    setStep(3);
+  };
+
+  const reset = () => { setStep(1); setRows([]); setHeaders([]); setError(null); setResultCount(0); };
+
+  return (
+    <Card title="Import z banku (CSV)" icon={paths.bank}>
+      <div style={{ fontSize: 13, color: "#8B97A8", marginBottom: 14 }}>
+        Wyeksportuj historię transakcji z aplikacji bankowej jako plik CSV, a potem wgraj go tutaj — appka sama doda transakcje.
+      </div>
+
+      {step === 1 && (
+        <div>
+          <button onClick={() => fileRef.current?.click()} style={primaryBtn}><Icon path={paths.upload} size={14} color="#0F1B2D" /> Wybierz plik CSV</button>
+          <input ref={fileRef} type="file" accept=".csv,text/csv" style={{ display: "none" }}
+            onChange={(e) => { if (e.target.files[0]) handleFile(e.target.files[0]); e.target.value = ""; }} />
+          {error && <div style={{ marginTop: 10, fontSize: 13, color: "#C1594F" }}>{error}</div>}
+        </div>
+      )}
+
+      {step === 2 && (
+        <div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 14, marginBottom: 16 }}>
+            <Field label="Kolumna z datą">
+              <select value={mapping.date} onChange={(e) => setMapping({ ...mapping, date: e.target.value })} style={inputStyle}>
+                {headers.map((h, i) => <option key={i} value={i}>{h || `Kolumna ${i + 1}`}</option>)}
+              </select>
+            </Field>
+            <Field label="Kolumna z kwotą">
+              <select value={mapping.amount} onChange={(e) => setMapping({ ...mapping, amount: e.target.value })} style={inputStyle}>
+                {headers.map((h, i) => <option key={i} value={i}>{h || `Kolumna ${i + 1}`}</option>)}
+              </select>
+            </Field>
+            <Field label="Kolumna z opisem (opcjonalnie)">
+              <select value={mapping.desc} onChange={(e) => setMapping({ ...mapping, desc: e.target.value })} style={inputStyle}>
+                <option value="">— brak —</option>
+                {headers.map((h, i) => <option key={i} value={i}>{h || `Kolumna ${i + 1}`}</option>)}
+              </select>
+            </Field>
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 14, marginBottom: 16 }}>
+            <Field label="Waluta">
+              <select value={currency} onChange={(e) => setCurrency(e.target.value)} style={inputStyle}>
+                <option value="PLN">PLN</option><option value="EUR">EUR</option>
+              </select>
+            </Field>
+            <Field label="Domyślna kategoria">
+              <select value={defaultCategory} onChange={(e) => setDefaultCategory(e.target.value)} style={inputStyle}>
+                {data.categories.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+              </select>
+            </Field>
+            <Field label="Znak kwoty oznacza">
+              <select value={signMode} onChange={(e) => setSignMode(e.target.value)} style={inputStyle}>
+                <option value="auto">ujemne = wydatek, dodatnie = wpływ</option>
+                <option value="all_expense">wszystko to wydatki</option>
+                <option value="all_income">wszystko to wpływy</option>
+              </select>
+            </Field>
+          </div>
+
+          {preview.length > 0 && (
+            <div style={{ marginBottom: 16, overflowX: "auto" }}>
+              <div style={{ fontSize: 11, color: "#8B97A8", marginBottom: 6 }}>Podgląd pierwszych wierszy:</div>
+              <table>
+                <thead><tr style={{ color: "#8B97A8" }}><th>Data</th><th>Kwota</th><th>Opis</th></tr></thead>
+                <tbody>
+                  {preview.map((p, i) => (
+                    <tr key={i} style={{ borderTop: "1px solid #1F3350" }}>
+                      <td style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{p.date || "—"}</td>
+                      <td style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{isNaN(p.amount) ? "—" : p.amount}</td>
+                      <td>{p.desc}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 10 }}>
+            <button onClick={doImport} style={primaryBtn}><Icon path={paths.check} size={14} color="#0F1B2D" /> Importuj {rows.length} wierszy</button>
+            <button onClick={reset} style={secondaryBtn}>Anuluj</button>
+          </div>
+        </div>
+      )}
+
+      {step === 3 && (
+        <div>
+          <div style={{ fontSize: 14, color: "#7FA88F", marginBottom: 12 }}>✓ Zaimportowano {resultCount} transakcji.</div>
+          <div style={{ fontSize: 12, color: "#5A6B84", marginBottom: 14 }}>Sprawdź je w zakładce Wydatki i popraw kategorie tam, gdzie trzeba (dropdown przy każdej transakcji).</div>
+          <button onClick={reset} style={secondaryBtn}>Importuj kolejny plik</button>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function Ustawienia({ data, update, onExport, onImportClick, importMsg }) {
+  const [newCat, setNewCat] = useState({ label: "", color: "#7B92B2" });
+  const [editingId, setEditingId] = useState(null);
+  const [editVal, setEditVal] = useState({ label: "", color: "" });
+
+  const addCategory = () => {
+    if (!newCat.label.trim()) return;
+    const cat = { id: uid(), label: newCat.label.trim(), color: newCat.color };
+    update((d) => ({ ...d, categories: [...d.categories, cat] }));
+    setNewCat({ label: "", color: "#7B92B2" });
+  };
+
+  const startEdit = (c) => { setEditingId(c.id); setEditVal({ label: c.label, color: c.color }); };
+  const saveEdit = (id) => {
+    update((d) => ({ ...d, categories: d.categories.map((c) => c.id === id ? { ...c, label: editVal.label.trim() || c.label, color: editVal.color } : c) }));
+    setEditingId(null);
+  };
+
+  const removeCategory = (id) => {
+    const usedCount = data.transactions.filter((t) => t.category === id).length;
+    if (usedCount > 0 && !window.confirm(`Ta kategoria jest użyta w ${usedCount} transakcjach. Transakcje zostaną, ale kategoria zniknie z listy. Usunąć?`)) return;
+    update((d) => ({ ...d, categories: d.categories.filter((c) => c.id !== id) }));
+  };
+
+  return (
+    <div style={{ marginTop: 22, display: "flex", flexDirection: "column", gap: 18 }}>
+      <ImportBankowyCSV data={data} update={update} />
+
+      <Card title="Twoje kategorie" icon={paths.settings}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
+          {data.categories.map((c) => (
+            <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderBottom: "1px solid #1F3350" }}>
+              {editingId === c.id ? (
+                <>
+                  <input type="color" value={editVal.color} onChange={(e) => setEditVal({ ...editVal, color: e.target.value })} />
+                  <input value={editVal.label} onChange={(e) => setEditVal({ ...editVal, label: e.target.value })} style={{ ...inputStyle, flex: 1 }} />
+                  <button onClick={() => saveEdit(c.id)} style={{ ...primaryBtn, padding: "6px 10px" }}><Icon path={paths.check} size={13} color="#0F1B2D" /></button>
+                </>
+              ) : (
+                <>
+                  <span style={{ width: 14, height: 14, borderRadius: 4, background: c.color, display: "inline-block", flexShrink: 0 }} />
+                  <span style={{ flex: 1, fontSize: 14 }}>{c.label}</span>
+                  <button onClick={() => startEdit(c)} style={iconBtn}><Icon path={paths.edit} size={14} /></button>
+                  <button onClick={() => removeCategory(c.id)} style={iconBtn}><Icon path={paths.trash} size={14} /></button>
+                </>
+              )}
+            </div>
+          ))}
+          {data.categories.length === 0 && <EmptyHint text="Brak kategorii — dodaj pierwszą poniżej." />}
+        </div>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <input type="color" value={newCat.color} onChange={(e) => setNewCat({ ...newCat, color: e.target.value })} />
+          <input placeholder="Nazwa nowej kategorii" value={newCat.label} onChange={(e) => setNewCat({ ...newCat, label: e.target.value })}
+            onKeyDown={(e) => { if (e.key === "Enter") addCategory(); }} style={{ ...inputStyle, flex: 1, minWidth: 160 }} />
+          <button onClick={addCategory} style={primaryBtn}><Icon path={paths.plus} size={14} color="#0F1B2D" /> Dodaj kategorię</button>
+        </div>
+      </Card>
+
+      <Card title="Kopia zapasowa danych" icon={paths.download}>
+        <div style={{ fontSize: 13, color: "#8B97A8", marginBottom: 14 }}>
+          Twoje dane siedzą tylko w tej przeglądarce na tym urządzeniu. Rób regularnie kopię zapasową — plik możesz później wczytać tu albo na innym telefonie.
+        </div>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <button onClick={onExport} style={primaryBtn}><Icon path={paths.download} size={14} color="#0F1B2D" /> Eksportuj kopię (.json)</button>
+          <button onClick={onImportClick} style={secondaryBtn}><Icon path={paths.upload} size={14} color="#EDEFF2" /> Wczytaj kopię</button>
+        </div>
+        {importMsg && (
+          <div style={{ marginTop: 12, fontSize: 13, color: importMsg.ok ? "#7FA88F" : "#C1594F" }}>{importMsg.text}</div>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
